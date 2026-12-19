@@ -42,6 +42,12 @@ Documents are treated as untrusted:
 - Image paths must resolve (after symlinks) inside the document's folder. Reads are non-blocking, so a FIFO cannot hang the program, and size and pixel limits apply.
 - Only `http`, `https` and `mailto` links become hyperlinks, and terminal escape sequences in the source are removed.
 
+## Cache
+
+Rendered diagrams are cached by content in `$EZU_CACHE_DIR`, else `$XDG_CACHE_HOME/ezu`, else `~/.cache/ezu`. The key covers the diagram text, the theme, ezu, pele, resvg and the font files, so upgrading any of them renders afresh. The directory must be yours and private (`0700`), otherwise the cache is not used. Once it holds more than 200 entries (`EZU_CACHE_MAX`) the oldest are deleted. `EZU_NO_CACHE=1` turns it off.
+
+An image taller than the window is shown in several bands, each fitting the window, so it never covers the text after it.
+
 ## Limitations
 
 - Diagrams and images need a kitty-graphics terminal. Ghostty is the only one tested; the detection query is not verified on other terminals.
