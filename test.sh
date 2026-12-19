@@ -3,6 +3,8 @@
 set -e; cd "$(dirname "$0")"; mkdir -p out; fail=0
 # piped output is plain text by default; the suites below check the rich output, so force it
 export EZU_GRAPHICS=on
+# the suites below compare renders; the cache has its own test (test-cache.mjs), so keep it out of the way here
+export EZU_NO_CACHE=1
 run() { # name, mermaid text
   printf '%s\n' "$2" | ./ezu.js --png "out/$1.png"
   node -e "const b=require('fs').readFileSync('out/$1.png');if(b.slice(1,4).toString()!=='PNG'||b.length<1500)process.exit(1)" \
@@ -230,5 +232,6 @@ printf 'flowchart LR\n  A-->B\n' > out/theme.mmd
 ./ezu.js --png out/t-dark.png --dark out/theme.mmd; ./ezu.js --png out/t-light.png --light out/theme.mmd; ./ezu.js --png out/t-def.png out/theme.mmd
 { cmp -s out/t-dark.png out/t-def.png && ! cmp -s out/t-dark.png out/t-light.png; } \
   && echo "ok   dark and light flags" || { echo "FAIL dark and light flags"; fail=1; }
+node test-cache.mjs || fail=1
 ./test-syntax.sh || fail=1
 [ $fail = 0 ] && echo ALL GREEN || { echo RED; exit 1; }

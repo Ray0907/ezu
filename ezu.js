@@ -8,6 +8,7 @@ import { Resvg } from '@resvg/resvg-js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { createHash, randomBytes } from 'node:crypto';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import { Marked } from 'marked';
 import { markedTerminal } from 'marked-terminal';
@@ -90,12 +91,59 @@ export function fontOptions(svg, dirs = FONT_DIRS) {
   return need.every(Boolean) ? { loadSystemFonts: false, fontFiles: need } : { loadSystemFonts: true };
 }
 
-export function toPng(text, { light = false } = {}) {
+function renderPng(text, light) {
   const theme = light ? { ...LIGHT, ...LIGHT_SERIES } : { ...DARK, ...DARK_SERIES };
   const { svg } = render(text);
   const flat = flatten(selfContained(svg), theme);
   if (/var\(/.test(flat)) throw new Error('unresolved var() in svg');
   return svgToPng(flat, { background: theme.bg, fitTo: { mode: 'zoom', value: 2 }, font: fontOptions(flat) });
+}
+
+// Render cache. The key covers everything that changes the picture: the text, the theme, this file, the
+// pele and resvg builds, and the font files (path, size, mtime). A planted or truncated entry is not served:
+// it must be a PNG, otherwise it is re-rendered. Entries are written to a temp file and renamed into place,
+// the directory is 0700, and the oldest entries go once there are more than EZU_CACHE_MAX (default 200).
+// ponytail: eviction races between processes may drop a few extra entries; that costs a re-render, not correctness.
+const stamp = f => { try { const t = fs.statSync(f); return `${f}:${t.size}:${t.mtimeMs}`; } catch { return ''; } };
+const resolved = m => { try { return new URL(import.meta.resolve(m)).pathname; } catch { return m; } };
+let selfStamp = null;
+const buildId = () => selfStamp ??= [new URL(import.meta.url).pathname, resolved('pele'), resolved('@resvg/resvg-js')].map(stamp).join('|');
+const fontId = () => FONT_DIRS.flatMap(d => ['Arial.ttf', 'Arial Unicode.ttf'].map(n => stamp(d + n))).join('|');
+export const cacheKey = (text, light, fonts = fontId()) =>
+  createHash('sha256').update(JSON.stringify([text, !!light, fonts, buildId()])).digest('hex');
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const cacheDir = () => process.env.EZU_CACHE_DIR
+  || path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'ezu');
+
+// ours alone: owned by this user and closed to group and others, else anyone could plant a picture
+const ownPrivate = dir => { try { const t = fs.statSync(dir); return t.uid === process.getuid?.() && !(t.mode & 0o077); } catch { return false; } };
+
+export function toPng(text, { light = false } = {}) {
+  if (process.env.EZU_NO_CACHE) return renderPng(text, light);
+  const dir = cacheDir(), file = path.join(dir, cacheKey(text, light) + '.png');
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!ownPrivate(dir)) return renderPng(text, light);
+    const hit = fs.readFileSync(file);
+    if (hit.length > 100 && hit.subarray(0, 8).equals(PNG_MAGIC)) return hit;
+  } catch {}
+  const png = renderPng(text, light);
+  try {
+    if (!ownPrivate(dir)) return png;
+    const tmp = path.join(dir, `.${randomBytes(6).toString('hex')}.tmp`);
+    fs.writeFileSync(tmp, png, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    evict(dir);
+  } catch {} // a read-only or full disk must never break rendering
+  return png;
+}
+
+function evict(dir) {
+  const max = +process.env.EZU_CACHE_MAX || 200;
+  const all = fs.readdirSync(dir).filter(f => f.endsWith('.png'));
+  if (all.length <= max) return;
+  all.map(f => [f, fs.statSync(path.join(dir, f)).mtimeMs]).sort((a, b) => a[1] - b[1])
+    .slice(0, all.length - max).forEach(([f]) => fs.rmSync(path.join(dir, f), { force: true }));
 }
 
 // Links and images must not go through marked-terminal / wrap-ansi as real escapes: they would count as
