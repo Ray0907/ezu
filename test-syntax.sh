@@ -222,8 +222,11 @@ const have = ['/System/Library/Fonts/Supplemental/Arial.ttf', '/Library/Fonts/Ar
 if (!have) { console.log('  (known font files absent; system-font fallback is expected here)'); process.exit(0); }
 const ascii = fontOptions('<text>Hello</text>'), wide = fontOptions('<text>開始</text>');
 if (ascii.loadSystemFonts || ascii.fontFiles.length !== 1) note('ascii text should use one font file');
-if (wide.loadSystemFonts || wide.fontFiles.length !== 1 || wide.fontFiles[0] === ascii.fontFiles[0]) note('non-ascii text should use a different, wider font');
+if (wide.loadSystemFonts || wide.fontFiles.length !== 2 || wide.fontFiles[0] !== ascii.fontFiles[0] || wide.fontFiles[1] === ascii.fontFiles[0]) note('non-ascii text should load Arial first, then the wider font as glyph fallback');
 if (!fontOptions('<text>x</text>', ['/nonexistent/']).loadSystemFonts) note('missing fonts must fall back to system fonts');
+// wide text must not pay Arial Unicode layout cost for its ASCII runs (~0.8 s per diagram when it was the only face)
+const tw = performance.now(); for (let i = 0; i < 3; i++) toPng('flowchart TD\n  A["start → 開始"] --> B[end]');
+const msw = (performance.now() - tw) / 3; if (msw > 400) note('mixed-text render took ' + msw.toFixed(0) + ' ms each');
 // 10 ascii diagrams must not pay a font scan each (was ~200 ms apiece, ~2 s total)
 const t = performance.now(); for (let i = 0; i < 10; i++) toPng(samples.flowchart);
 const ms = performance.now() - t; if (ms > 1000) note('10 renders took ' + ms.toFixed(0) + ' ms');

@@ -79,13 +79,15 @@ export function withEmptyCwd(fn) {
 export const svgToPng = (svg, opts) => withEmptyCwd(() => new Resvg(selfContained(svg), opts).render().asPng());
 
 // Scanning every system font costs ~200 ms per Resvg, i.e. per diagram, and a Resvg is built for each one.
-// Load only the face the text needs: Arial for ASCII, Arial Unicode (covers CJK) otherwise; both render
-// the same as the system fallback. Without those files (other platforms) it still scans system fonts.
+// Load only what the text needs: Arial for ASCII; otherwise Arial first (ASCII runs stay fast, laying them out
+// with Arial Unicode alone was ~4x slower) plus Arial Unicode as glyph fallback (CJK, arrows, dashes).
+// Without those files (other platforms) it still scans system fonts.
 const FONT_DIRS = ['/System/Library/Fonts/Supplemental/', '/Library/Fonts/'];
 export function fontOptions(svg, dirs = FONT_DIRS) {
-  const name = /[^\x00-\x7f]/.test(svg) ? 'Arial Unicode.ttf' : 'Arial.ttf';
-  const file = dirs.map(d => d + name).find(f => fs.existsSync(f));
-  return file ? { loadSystemFonts: false, fontFiles: [file] } : { loadSystemFonts: true };
+  const find = name => dirs.map(d => d + name).find(f => fs.existsSync(f));
+  const arial = find('Arial.ttf'), wide = find('Arial Unicode.ttf');
+  const need = /[^\x00-\x7f]/.test(svg) ? [arial, wide] : [arial];
+  return need.every(Boolean) ? { loadSystemFonts: false, fontFiles: need } : { loadSystemFonts: true };
 }
 
 export function toPng(text, { light = false } = {}) {
