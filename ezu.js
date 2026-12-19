@@ -15,7 +15,7 @@ import { markedTerminal } from 'marked-terminal';
 import markedFootnote from 'marked-footnote';
 import chalk from 'chalk';
 import wrap from 'wrap-ansi';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const DARK = { bg: '#1e1e2e', fg: '#e6e6ef', muted: '#9a9ab0', line: '#b4b4c8', surface: '#2b2b3d',
   'surface-alt': '#363650', border: '#5a5a78', accent: '#7aa2f7' };
@@ -105,13 +105,23 @@ function renderPng(text, light) {
 // the directory is 0700, and the oldest entries go once there are more than EZU_CACHE_MAX (default 200).
 // ponytail: eviction races between processes may drop a few extra entries; that costs a re-render, not correctness.
 const stamp = f => { try { const t = fs.statSync(f); return `${f}:${t.size}:${t.mtimeMs}`; } catch { return ''; } };
-const resolved = m => { try { return new URL(import.meta.resolve(m)).pathname; } catch { return m; } };
+const resolved = m => { try { return fileURLToPath(import.meta.resolve(m)); } catch { return m; } };
 let selfStamp = null;
-const buildId = () => selfStamp ??= [new URL(import.meta.url).pathname, resolved('pele'), resolved('@resvg/resvg-js')].map(stamp).join('|');
-const fontId = () => FONT_DIRS.flatMap(d => ['Arial.ttf', 'Arial Unicode.ttf'].map(n => stamp(d + n))).join('|');
-export const cacheKey = (text, light, fonts = fontId()) =>
+const buildId = () => selfStamp ??= [fileURLToPath(import.meta.url), resolved('pele'), resolved('@resvg/resvg-js')].map(stamp).join('|');
+// "" when either face is missing: fontOptions then falls back to scanning system fonts, which this key cannot see
+export const fontId = (dirs = FONT_DIRS) => {
+  const ids = ['Arial.ttf', 'Arial Unicode.ttf'].map(n => { const f = dirs.map(d => d + n).find(f => fs.existsSync(f)); return f ? stamp(f) : ''; });
+  return ids.every(Boolean) ? ids.join('|') : '';
+};
+// null = not cacheable: unknown fonts mean system-font fallback, whose files this key cannot see
+export const cacheKey = (text, light, fonts = fontId()) => !fonts ? null :
   createHash('sha256').update(JSON.stringify([text, !!light, fonts, buildId()])).digest('hex');
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_END = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]); // IEND chunk
+const wholePng = b => b.length > 100 && b.subarray(0, 8).equals(PNG_MAGIC) && b.subarray(-12).equals(PNG_END);
+const CACHED = /^ezu-[0-9a-f]{64}\.png$/; // only files the cache wrote itself are ever evicted, never other apps' hash-named files
+// Pele draws the current date (Gantt's today marker), so such a picture is stale tomorrow
+const readsClock = text => /\bgantt\b/i.test(text); // anywhere: an init directive can share the line with the keyword
 const cacheDir = () => process.env.EZU_CACHE_DIR
   || path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'ezu');
 
@@ -119,20 +129,21 @@ const cacheDir = () => process.env.EZU_CACHE_DIR
 const ownPrivate = dir => { try { const t = fs.statSync(dir); return t.uid === process.getuid?.() && !(t.mode & 0o077); } catch { return false; } };
 
 export function toPng(text, { light = false } = {}) {
-  if (process.env.EZU_NO_CACHE) return renderPng(text, light);
-  const dir = cacheDir(), file = path.join(dir, cacheKey(text, light) + '.png');
+  const key = process.env.EZU_NO_CACHE && process.env.EZU_NO_CACHE !== '0' ? null : cacheKey(text, light);
+  if (!key || readsClock(text)) return renderPng(text, light);
+  const dir = cacheDir(), file = path.join(dir, `ezu-${key}.png`);
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (!ownPrivate(dir)) return renderPng(text, light);
     const hit = fs.readFileSync(file);
-    if (hit.length > 100 && hit.subarray(0, 8).equals(PNG_MAGIC)) return hit;
+    if (wholePng(hit)) return hit;
   } catch {}
   const png = renderPng(text, light);
   try {
     if (!ownPrivate(dir)) return png;
     const tmp = path.join(dir, `.${randomBytes(6).toString('hex')}.tmp`);
-    fs.writeFileSync(tmp, png, { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    try { fs.writeFileSync(tmp, png, { mode: 0o600 }); fs.renameSync(tmp, file); }
+    finally { fs.rmSync(tmp, { force: true }); }
     evict(dir);
   } catch {} // a read-only or full disk must never break rendering
   return png;
@@ -140,9 +151,10 @@ export function toPng(text, { light = false } = {}) {
 
 function evict(dir) {
   const max = +process.env.EZU_CACHE_MAX || 200;
-  const all = fs.readdirSync(dir).filter(f => f.endsWith('.png'));
+  const all = fs.readdirSync(dir).filter(f => CACHED.test(f));
   if (all.length <= max) return;
-  all.map(f => [f, fs.statSync(path.join(dir, f)).mtimeMs]).sort((a, b) => a[1] - b[1])
+  const age = f => { try { return fs.statSync(path.join(dir, f)).mtimeMs; } catch { return 0; } }; // another process may have removed it
+  all.map(f => [f, age(f)]).sort((a, b) => a[1] - b[1])
     .slice(0, all.length - max).forEach(([f]) => fs.rmSync(path.join(dir, f), { force: true }));
 }
 
@@ -259,11 +271,13 @@ export function resolveCaps({ reply = null, env = {}, tty = false }) {
 // With band = {cellW, cellH, maxRows, pad}, an image taller than maxRows is transmitted once (a=t) and placed
 // as contiguous bands (a=p with a source crop), each at most maxRows tall: a single tall placement runs past
 // the window and covers the text and prompt after it (seen in Ghostty; sending r= did not help).
-let nextImageId = 1;
+// ids start at a random point so a later run in the same terminal does not replace an earlier image
+let nextImageId = 1 + (randomBytes(4).readUInt32BE(0) >>> 2);
 export function kitty(png, cols, band) {
   const b64 = png.toString('base64'), w = png.readUInt32BE(16), h = png.readUInt32BE(20);
-  const rows = band && cols ? Math.ceil(h * (cols * band.cellW / w) / band.cellH) : 0;
-  const sliced = rows > band?.maxRows;
+  const rows = band && cols ? Math.ceil(h * cols * band.cellW / (w * band.cellH)) : 0;
+  const step = Math.max(1, Math.floor(band?.maxRows) || 1); // a window of 3 rows or fewer still advances
+  const sliced = Number.isFinite(rows) && rows > step; // zero width or zero cell height gives Infinity: send it whole
   const id = nextImageId++;
   let out = '';
   for (let i = 0; i < b64.length; i += 4096) {
@@ -272,12 +286,15 @@ export function kitty(png, cols, band) {
     out += `\x1b_G${head}m=${more};${b64.slice(i, i + 4096)}\x1b\\`;
   }
   if (!sliced) return out + '\n';
-  for (let row = 0; row < rows; row += band.maxRows) {
-    const end = Math.min(row + band.maxRows, rows), y = Math.round(row * h / rows), bh = Math.round(end * h / rows) - y;
-    out += `\x1b_Ga=p,i=${id},x=0,y=${y},w=${w},h=${bh},c=${cols},r=${end - row},q=2\x1b\\`;
-    out += end < rows ? '\n' + band.pad : '\n';
+  const placements = [];
+  for (let row = 0; row < rows; row += step) {
+    const end = Math.min(row + step, rows), y = Math.round(row * h / rows), bh = Math.round(end * h / rows) - y;
+    // h=0 would mean "to the bottom" to kitty; an image stretched past its pixel height has rows with no pixels of their own, so they repeat the nearest source row
+    // no pixel of its own: take the source row under the middle of this band, so stretched rows are shared evenly
+    const sy = bh >= 1 ? y : Math.min(h - 1, Math.floor((row + end) / 2 * h / rows));
+    placements.push(`\x1b_Ga=p,i=${id},x=0,y=${sy},w=${w},h=${Math.max(1, bh)},c=${cols},r=${end - row},q=2\x1b\\`);
   }
-  return out;
+  return out + placements.join('\n' + band.pad) + '\n';
 }
 
 // Local png/svg inside the document's own directory tree only. Remote URLs, other schemes, absolute

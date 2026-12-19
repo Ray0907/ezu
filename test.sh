@@ -233,5 +233,6 @@ printf 'flowchart LR\n  A-->B\n' > out/theme.mmd
 { cmp -s out/t-dark.png out/t-def.png && ! cmp -s out/t-dark.png out/t-light.png; } \
   && echo "ok   dark and light flags" || { echo "FAIL dark and light flags"; fail=1; }
 node test-cache.mjs || fail=1
+node test-bands.mjs || fail=1
 ./test-syntax.sh || fail=1
 [ $fail = 0 ] && echo ALL GREEN || { echo RED; exit 1; }
