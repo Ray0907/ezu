@@ -99,6 +99,22 @@ const w = png.readUInt32BE(16);
 const esc = kitty(png, fit(w,10,10));
 process.exit(ok && esc.includes('c=') && esc.startsWith('\x1b_Ga=T,f=100,c=') ? 0 : 1)" \
   && echo "ok   width fit" || { echo "FAIL width fit"; fail=1; }
+# tall image: taller than the window is sent once and placed as bands (a=p source crops), each within the
+# window, contiguous with no gap; an image that fits stays a single a=T, byte-identical to before
+node --input-type=module -e "
+import {fit, kitty, toPng} from './ezu.js'; import fs from 'node:fs';
+const small = fs.readFileSync('out/flowchart.png'), c = fit(small.readUInt32BE(16), 80, 20);
+const same = kitty(small, c, {cellW: 20, cellH: 40, maxRows: 1000, pad: '  '}) === kitty(small, c);
+const chain = 'flowchart TD\n' + Array.from({length: 40}, (_, i) => 'N' + i + '[step ' + i + ']' + (i ? '' : '')).join(' --> ');
+const tall = toPng(chain), w = tall.readUInt32BE(16), h = tall.readUInt32BE(20), cw = 20, ch = 40, S = 20;
+const cc = fit(w, 80, cw), out = kitty(tall, cc, {cellW: cw, cellH: ch, maxRows: S, pad: '  '});
+const bands = [...out.matchAll(/a=p,i=\d+,x=0,y=(\d+),w=(\d+),h=(\d+),c=(\d+),r=(\d+)/g)].map(m => m.slice(1).map(Number));
+let y = 0, contiguous = true; for (const [by, bw, bh, , br] of bands) { if (by !== y || bw !== w || br > S) contiguous = false; y += bh; }
+const ok = same && !out.includes('a=T') && out.includes('a=t,') && bands.length > 1 && contiguous && y === h
+  && out.split('\n').length === bands.length + 1;
+if (!ok) console.error({same, bands: bands.length, contiguous, y, h});
+process.exit(ok ? 0 : 1)" \
+  && echo "ok   tall image bands" || { echo "FAIL tall image bands"; fail=1; }
 # escape injection: ESC/BEL/OSC from untrusted markdown must not reach the terminal
 printf 'safe \033]52;c;ZXZpbA==\007 text\n' > out/evil.md
 ./ezu.js out/evil.md > out/evil.txt

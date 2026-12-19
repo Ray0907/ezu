@@ -201,20 +201,35 @@ export function resolveCaps({ reply = null, env = {}, tty = false }) {
   const lum = bgLuminance(r);
   return {
     cellW: cell ? +cell[1] : 18, // 18px ~ retina cell, for terminals without CSI 16 t
+    cellH: cell ? +/\x1b\[6;(\d+);/.exec(r)[1] : 36,
     light: lum !== null && lum > 0.5,
     graphics: forced ?? (tty ? replyGraphics(r) ?? envGraphics(env) : false),
   };
 }
 
-// kitty graphics: PNG payload in <=4096-byte base64 chunks; cols sets display width (rows keep aspect)
-export function kitty(png, cols) {
-  const b64 = png.toString('base64');
+// kitty graphics: PNG payload in <=4096-byte base64 chunks; cols sets display width (rows keep aspect).
+// With band = {cellW, cellH, maxRows, pad}, an image taller than maxRows is transmitted once (a=t) and placed
+// as contiguous bands (a=p with a source crop), each at most maxRows tall: a single tall placement runs past
+// the window and covers the text and prompt after it (seen in Ghostty; sending r= did not help).
+let nextImageId = 1;
+export function kitty(png, cols, band) {
+  const b64 = png.toString('base64'), w = png.readUInt32BE(16), h = png.readUInt32BE(20);
+  const rows = band && cols ? Math.ceil(h * (cols * band.cellW / w) / band.cellH) : 0;
+  const sliced = rows > band?.maxRows;
+  const id = nextImageId++;
   let out = '';
   for (let i = 0; i < b64.length; i += 4096) {
     const more = i + 4096 < b64.length ? 1 : 0;
-    out += `\x1b_G${i === 0 ? `a=T,f=100,${cols ? `c=${cols},` : ''}` : ''}m=${more};${b64.slice(i, i + 4096)}\x1b\\`;
+    const head = i ? '' : sliced ? `a=t,f=100,i=${id},q=2,` : `a=T,f=100,${cols ? `c=${cols},` : ''}`;
+    out += `\x1b_G${head}m=${more};${b64.slice(i, i + 4096)}\x1b\\`;
   }
-  return out + '\n';
+  if (!sliced) return out + '\n';
+  for (let row = 0; row < rows; row += band.maxRows) {
+    const end = Math.min(row + band.maxRows, rows), y = Math.round(row * h / rows), bh = Math.round(end * h / rows) - y;
+    out += `\x1b_Ga=p,i=${id},x=0,y=${y},w=${w},h=${bh},c=${cols},r=${end - row},q=2\x1b\\`;
+    out += end < rows ? '\n' + band.pad : '\n';
+  }
+  return out;
 }
 
 // Local png/svg inside the document's own directory tree only. Remote URLs, other schemes, absolute
@@ -248,9 +263,9 @@ function loadImage(href, baseDir) {
 
 const mermaidNote = chalk.dim('mermaid diagram (terminal graphics unavailable), source:');
 
-export function renderMarkdown(src, { W, PAD, cols, cellW, baseDir, light, graphics, links }) {
+export function renderMarkdown(src, { W, PAD, cols, cellW, cellH, rows, baseDir, light, graphics, links }) {
   URLS.length = IMAGES.length = 0;
-  const img = png => { IMAGES.push(kitty(png, fit(png.readUInt32BE(16), cols - 2 * PAD.length, cellW)).slice(0, -1)); return `\n\x1b[953;${IMAGES.length - 1}m\n\n`; };
+  const img = png => { IMAGES.push(kitty(png, fit(png.readUInt32BE(16), cols - 2 * PAD.length, cellW), { cellW, cellH, maxRows: rows - 3, pad: PAD }).slice(0, -1)); return `\n\x1b[953;${IMAGES.length - 1}m\n\n`; };
 
   // marked-terminal keeps a reference to tableOptions, so mutating it per table sets cli-table3 options
   const tableOptions = { style: { head: ['bold'], border: ['grey'] } };
@@ -356,7 +371,7 @@ async function main() {
   const W = args.width === null ? Math.min(room, 70) : args.width || room; // content width
   const src = fs.readFileSync(args.file ?? 0, 'utf8');
   if ((args.md || /\.(md|markdown)$/i.test(args.file ?? '')) && !args.pngOut) {
-    process.stdout.write(renderMarkdown(src, { W, PAD, cols, cellW: caps.cellW, light, graphics: caps.graphics,
+    process.stdout.write(renderMarkdown(src, { W, PAD, cols, cellW: caps.cellW, cellH: caps.cellH, rows: process.stdout.rows || 40, light, graphics: caps.graphics,
       links: tty || process.env.EZU_GRAPHICS === 'on', // no process.exit: let a pipe drain
       baseDir: args.file ? path.dirname(path.resolve(args.file)) : process.cwd() }));
     return;
@@ -364,7 +379,7 @@ async function main() {
   if (tty && !caps.graphics && !args.pngOut) { process.stdout.write(`${PAD}${mermaidNote}\n${src.trimEnd()}\n`); return; }
   const png = toPng(src, { light });
   if (args.pngOut) fs.writeFileSync(args.pngOut, png);
-  else if (tty) process.stdout.write(PAD + kitty(png, fit(png.readUInt32BE(16), room, caps.cellW)));
+  else if (tty) process.stdout.write(PAD + kitty(png, fit(png.readUInt32BE(16), room, caps.cellW), { cellW: caps.cellW, cellH: caps.cellH, maxRows: (process.stdout.rows || 40) - 3, pad: PAD }));
   else process.stdout.write(png);
 }
 
